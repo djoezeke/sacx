@@ -1,19 +1,39 @@
+# Cargo.toml
 [workspace]
 resolver = "2"
 members = ["crates/chat-crypto", "crates/chat-storage", "crates/chat-net", "crates/chat-tui"]
 
 [workspace.package]
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
+version      = "0.1.0"
+edition      = "2021"
+license      = "MIT OR Apache-2.0"
+rust-version = "1.80"
 
 [workspace.dependencies]
-anyhow = "1"
-chacha20poly1305 = "0.10"
-clap = { version = "4", features = ["derive"] }
-crossterm = "0.27"
-ratatui = "0.26"
+# async runtime
 tokio = { version = "1", features = ["full"] }
-thiserror = "1"
-zeroize = { version = "1", features = ["derive"] }
-rand = "0.8"
+
+# TUI
+ratatui   = "0.29"
+crossterm = "0.28"
+
+# crypto
+ed25519-dalek       = { version = "2", features = ["rand_core"] }
+x25519-dalek        = { version = "2", features = ["static_secrets"] }
+chacha20poly1305    = "0.10"
+hkdf                = "0.12"
+sha2                = "0.10"
+argon2              = "0.5"
+blake3              = "1"
+zeroize             = { version = "1", features = ["derive"] }
+rand_core           = "0.6"
+rand                = "0.8"
+
+# storage
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+# CLI / errors
+clap      = { version = "4", features = ["derive"] }
+rpassword = "7"
+anyhow    = "1"
+thiserror = "2"

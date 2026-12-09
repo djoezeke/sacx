@@ -6,3 +6,4 @@ edition.workspace = true
 chat-crypto = {path="../chat-crypto"}
 tokio.workspace = true
 thiserror.workspace = true
+rand.workspace = true
