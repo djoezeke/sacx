@@ -1,0 +1,16 @@
+[package]
+name = "chat-tui"
+version.workspace = true
+edition.workspace = true
+[[bin]]
+name = "p2p-chat"
+path = "src/main.rs"
+[dependencies]
+anyhow.workspace = true
+chat-crypto = {path="../chat-crypto"}
+chat-storage = {path="../chat-storage"}
+chat-net = {path="../chat-net"}
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+tokio.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "chat-net"
+version.workspace = true
+edition.workspace = true
+[dependencies]
+chat-crypto = {path="../chat-crypto"}
+tokio.workspace = true
+thiserror.workspace = true
