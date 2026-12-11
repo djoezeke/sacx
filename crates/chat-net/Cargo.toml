@@ -1,9 +1,19 @@
 [package]
 name = "chat-net"
+description = "Direct peer-to-peer TCP transport and cover traffic for sacx"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
 [dependencies]
-chat-crypto = {path="../chat-crypto"}
-tokio.workspace = true
-thiserror.workspace = true
+chat-crypto.workspace = true
 rand.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

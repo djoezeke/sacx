@@ -1,39 +1,76 @@
-// crates/chat-crypto/src/safety.rs
-use blake3::Hasher;
+//! The 12-digit safety number two users compare out of band.
+//!
+//! Twelve decimal digits carry only about 40 bits, and the number depends only
+//! on the two long-term keys. An active attacker who is willing to search for a
+//! pair of look-alike keys can find one with roughly 2^20 work per side, so the
+//! number is a convenient check against opportunistic interception, **not**
+//! proof against a prepared attacker. For high-assurance verification compare
+//! the full fingerprints ([`PublicIdentity::fingerprint`]).
 
-/// Symmetric 12-digit code derived from the sorted Ed25519 keys.
-pub fn safety_number(a: &[u8; 32], b: &[u8; 32]) -> String {
-    let (first, second) = if a <= b { (a, b) } else { (b, a) };
-    let mut hasher = Hasher::new();
-    hasher.update(b"sacx-safety-number");
-    hasher.update(first);
-    hasher.update(second);
-    let digest = hasher.finalize();
+use std::fmt;
 
-    let n = u64::from_be_bytes([
-        digest.as_bytes()[0],
-        digest.as_bytes()[1],
-        digest.as_bytes()[2],
-        digest.as_bytes()[3],
-        digest.as_bytes()[4],
-        digest.as_bytes()[5],
-        digest.as_bytes()[6],
-        digest.as_bytes()[7],
-    ]) % 1_000_000_000_000;
-    format!("{:06}-{:06}", n / 1_000_000, n % 1_000_000)
+use crate::PublicIdentity;
+
+const CONTEXT: &str = "sacx v1 safety number";
+const MODULUS: u64 = 1_000_000_000_000;
+
+/// A symmetric `XXXXXX-XXXXXX` code derived from both identity keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetyNumber(String);
+
+impl SafetyNumber {
+    /// Order of the arguments does not matter.
+    pub fn compute(a: &PublicIdentity, b: &PublicIdentity) -> Self {
+        let (low, high) = if a.as_bytes() <= b.as_bytes() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let mut hasher = blake3::Hasher::new_derive_key(CONTEXT);
+        hasher.update(low.as_bytes());
+        hasher.update(high.as_bytes());
+        let mut prefix = [0u8; 8];
+        hasher.finalize_xof().fill(&mut prefix);
+        let value = u64::from_be_bytes(prefix) % MODULUS;
+        Self(format!("{:06}-{:06}", value / 1_000_000, value % 1_000_000))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SafetyNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Identity;
 
     #[test]
-    fn safety_number_is_symmetric_and_twelve_digits() {
-        let a = [1u8; 32];
-        let b = [2u8; 32];
-        let number = safety_number(&a, &b);
-        assert_eq!(number, safety_number(&b, &a));
-        assert_eq!(number.len(), 13);
-        assert_eq!(number.as_bytes()[6], b'-');
+    fn symmetric_and_well_formed() {
+        let a = Identity::generate().unwrap().public();
+        let b = Identity::generate().unwrap().public();
+        let ab = SafetyNumber::compute(&a, &b);
+        assert_eq!(ab, SafetyNumber::compute(&b, &a));
+
+        let (left, right) = ab.as_str().split_once('-').unwrap();
+        for half in [left, right] {
+            assert_eq!(half.len(), 6);
+            assert!(half.bytes().all(|c| c.is_ascii_digit()));
+        }
+    }
+
+    #[test]
+    fn depends_on_both_keys() {
+        let a = Identity::generate().unwrap().public();
+        let b = Identity::generate().unwrap().public();
+        let c = Identity::generate().unwrap().public();
+        assert_ne!(SafetyNumber::compute(&a, &b), SafetyNumber::compute(&a, &c));
+        assert_ne!(SafetyNumber::compute(&a, &b), SafetyNumber::compute(&c, &b));
     }
 }

@@ -1,39 +1,72 @@
-# Cargo.toml
 [workspace]
-resolver = "2"
-members = ["crates/chat-crypto", "crates/chat-storage", "crates/chat-net", "crates/chat-tui"]
+resolver = "3"
+members = ["crates/*"]
 
 [workspace.package]
-version      = "0.1.0"
-edition      = "2021"
-license      = "MIT OR Apache-2.0"
-rust-version = "1.80"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/djoezeke/sacx"
+publish = false
 
 [workspace.dependencies]
-# async runtime
-tokio = { version = "1", features = ["full"] }
+# Internal crates
+chat-crypto = { path = "crates/chat-crypto" }
+chat-storage = { path = "crates/chat-storage", default-features = false }
+chat-net = { path = "crates/chat-net" }
 
-# TUI
-ratatui   = "0.29"
-crossterm = "0.28"
+# Cryptography
+argon2 = { version = "0.6", features = ["alloc", "zeroize"] }
+blake3 = { version = "1.8", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+getrandom = "0.4"
+hkdf = "0.13"
+hmac = { version = "0.13", features = ["zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.8", features = ["derive"] }
 
-# crypto
-ed25519-dalek       = { version = "2", features = ["rand_core"] }
-x25519-dalek        = { version = "2", features = ["static_secrets"] }
-chacha20poly1305    = "0.10"
-hkdf                = "0.12"
-sha2                = "0.10"
-argon2              = "0.5"
-blake3              = "1"
-zeroize             = { version = "1", features = ["derive"] }
-rand_core           = "0.6"
-rand                = "0.8"
+# Storage
+rusqlite = { version = "0.43", features = ["bundled-sqlcipher"] }
 
-# storage
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+# Async and networking
+futures = "0.3"
+rand = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 
-# CLI / errors
-clap      = { version = "4", features = ["derive"] }
+# Application
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = { version = "0.29", features = ["bracketed-paste", "event-stream"] }
+dirs = "7"
+ratatui = "0.30"
 rpassword = "7"
-anyhow    = "1"
 thiserror = "2"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+# Testing
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+# Argon2id is deliberately expensive; without optimisation it is unusably slow
+# in debug and test builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

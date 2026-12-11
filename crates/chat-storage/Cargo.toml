@@ -1,8 +1,27 @@
 [package]
 name = "chat-storage"
+description = "SQLCipher-encrypted, minimal-metadata local storage for sacx"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["vendored-openssl"]
+# Build OpenSSL from source (needs perl and a C toolchain). Disable with
+# `--no-default-features` to link the system OpenSSL instead.
+vendored-openssl = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+
 [dependencies]
-thiserror.workspace = true
 rusqlite.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

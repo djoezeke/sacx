@@ -1,195 +1,399 @@
-// crates/chat-crypto/src/handshake.rs
-use ed25519_dalek::{Signature, Signer, Verifier};
+//! Mutually authenticated, forward-secret key exchange.
+//!
+//! ```text
+//! initiator                                             responder
+//!     |--- hello:  Ed25519 pub || X25519 ephemeral pub ----->|
+//!     |<-- hello:  Ed25519 pub || X25519 ephemeral pub ------|
+//!     |--- Ed25519 signature over the transcript ----------->|
+//!     |<-- Ed25519 signature over the transcript ------------|
+//! ```
+//!
+//! Each side signs
+//! `domain(role) || own_eph || peer_eph || own_identity || peer_identity`.
+//! The role-specific domain stops signatures being reflected, and binding both
+//! identities stops an attacker re-attributing one peer's ephemeral key to a
+//! different identity. Traffic keys are derived only after the peer's signature
+//! verifies, with HKDF-SHA256 salted by the whole transcript.
+//!
+//! This module does no I/O; the caller moves the bytes.
+
 use hkdf::Hkdf;
-use rand_core::OsRng;
 use sha2::Sha256;
-use x25519_dalek::{EphemeralSecret, PublicKey as X25519PublicKey};
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
-const DOMAIN: &[u8] = b"sacx-p2p-chat-v1/handshake";
+use crate::identity::random_fill;
+use crate::{CryptoError, Identity, PublicIdentity, RecvCipher, SafetyNumber, SendCipher};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HandshakeHello {
-    pub identity_pub: [u8; 32],
-    pub eph_pub: [u8; 32],
+/// Length of the first handshake message.
+pub const HELLO_LEN: usize = 64;
+/// Length of the second handshake message.
+pub const SIGNATURE_LEN: usize = 64;
+
+const SIG_DOMAIN_INITIATOR: &[u8] = b"sacx/v1 handshake signature initiator";
+const SIG_DOMAIN_RESPONDER: &[u8] = b"sacx/v1 handshake signature responder";
+const SALT_DOMAIN: &[u8] = b"sacx/v1 handshake transcript";
+const INFO_INIT_TO_RESP: &[u8] = b"sacx/v1 traffic key init->resp";
+const INFO_RESP_TO_INIT: &[u8] = b"sacx/v1 traffic key resp->init";
+
+/// Which side of the TCP connection we are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The side that dialled.
+    Initiator,
+    /// The side that accepted.
+    Responder,
 }
 
-impl HandshakeHello {
-    pub fn to_bytes(self) -> [u8; 64] {
-        let mut bytes = [0u8; 64];
-        bytes[..32].copy_from_slice(&self.identity_pub);
-        bytes[32..].copy_from_slice(&self.eph_pub);
-        bytes
+impl Role {
+    fn peer(self) -> Self {
+        match self {
+            Self::Initiator => Self::Responder,
+            Self::Responder => Self::Initiator,
+        }
     }
 
-    pub fn from_bytes(bytes: [u8; 64]) -> Self {
-        let mut identity_pub = [0u8; 32];
-        identity_pub.copy_from_slice(&bytes[..32]);
-        let mut eph_pub = [0u8; 32];
-        eph_pub.copy_from_slice(&bytes[32..]);
-        Self {
-            identity_pub,
-            eph_pub,
+    fn signature_domain(self) -> &'static [u8] {
+        match self {
+            Self::Initiator => SIG_DOMAIN_INITIATOR,
+            Self::Responder => SIG_DOMAIN_RESPONDER,
         }
     }
 }
 
-pub struct HandshakeState {
-    ephemeral: EphemeralSecret,
-    pub hello: HandshakeHello,
+/// The public values one side contributed.
+#[derive(Clone, Copy)]
+struct Party {
+    identity: PublicIdentity,
+    ephemeral: [u8; 32],
 }
 
-pub struct SessionKeys {
-    pub tx_key: [u8; 32],
-    pub rx_key: [u8; 32],
-    pub peer_identity: [u8; 32],
-    pub peer_fingerprint: String,
-    pub safety_number: String,
+fn signed_transcript(signer_role: Role, signer: &Party, other: &Party) -> Vec<u8> {
+    [
+        signer_role.signature_domain(),
+        &signer.ephemeral,
+        &other.ephemeral,
+        signer.identity.as_bytes(),
+        other.identity.as_bytes(),
+    ]
+    .concat()
 }
 
-impl HandshakeState {
-    pub fn new(identity: &crate::Identity) -> Self {
-        let ephemeral = EphemeralSecret::random_from_rng(OsRng);
-        let eph_pub = X25519PublicKey::from(&ephemeral);
-        Self {
-            ephemeral,
-            hello: HandshakeHello {
-                identity_pub: identity.verifying_key.to_bytes(),
-                eph_pub: *eph_pub.as_bytes(),
+/// A handshake that has sent its hello and awaits the peer's.
+pub struct Handshake<'a> {
+    identity: &'a Identity,
+    role: Role,
+    secret: StaticSecret,
+    local: Party,
+}
+
+impl<'a> Handshake<'a> {
+    /// Generates a fresh ephemeral key and returns the hello to send.
+    pub fn start(
+        identity: &'a Identity,
+        role: Role,
+    ) -> Result<(Self, [u8; HELLO_LEN]), CryptoError> {
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        random_fill(bytes.as_mut())?;
+        // `StaticSecret` is only the type that accepts caller-provided bytes;
+        // this key is used for exactly one exchange and wiped on drop.
+        let secret = StaticSecret::from(*bytes);
+        let local = Party {
+            identity: identity.public(),
+            ephemeral: PublicKey::from(&secret).to_bytes(),
+        };
+
+        let mut hello = [0u8; HELLO_LEN];
+        hello[..32].copy_from_slice(local.identity.as_bytes());
+        hello[32..].copy_from_slice(&local.ephemeral);
+
+        Ok((
+            Self {
+                identity,
+                role,
+                secret,
+                local,
             },
-        }
+            hello,
+        ))
     }
 
-    pub fn sign_transcript(
-        identity: &crate::Identity,
-        initiator_eph: &[u8; 32],
-        responder_eph: &[u8; 32],
-    ) -> [u8; 64] {
-        let transcript = transcript(initiator_eph, responder_eph);
-        identity.signing_key.sign(&transcript).to_bytes()
-    }
-
-    pub fn finish(
+    /// Processes the peer's hello and returns our signature to send.
+    pub fn receive_hello(
         self,
-        identity: &crate::Identity,
-        peer: HandshakeHello,
-        peer_signature: [u8; 64],
-        initiator: bool,
-    ) -> crate::Result<SessionKeys> {
-        let (initiator_eph, responder_eph) = if initiator {
-            (self.hello.eph_pub, peer.eph_pub)
-        } else {
-            (peer.eph_pub, self.hello.eph_pub)
-        };
-        let peer_key = ed25519_dalek::VerifyingKey::from_bytes(&peer.identity_pub)
-            .map_err(|_| crate::Error::InvalidPeerKey)?;
-        let signature = Signature::from_bytes(&peer_signature);
-        peer_key
-            .verify(&transcript(&initiator_eph, &responder_eph), &signature)
-            .map_err(|_| crate::Error::HandshakeSignature)?;
+        hello: &[u8; HELLO_LEN],
+    ) -> Result<(AwaitingSignature, [u8; SIGNATURE_LEN]), CryptoError> {
+        let mut identity = [0u8; 32];
+        let mut ephemeral = [0u8; 32];
+        identity.copy_from_slice(&hello[..32]);
+        ephemeral.copy_from_slice(&hello[32..]);
 
-        let peer_ephemeral = X25519PublicKey::from(peer.eph_pub);
-        let shared = self.ephemeral.diffie_hellman(&peer_ephemeral);
-        if !shared.was_contributory() {
-            return Err(crate::Error::InvalidPeerKey);
-        }
-        let (init_to_resp, resp_to_init) = derive_directional_keys(shared.as_bytes())?;
-        let (tx_key, rx_key) = if initiator {
-            (init_to_resp, resp_to_init)
-        } else {
-            (resp_to_init, init_to_resp)
+        let peer = Party {
+            identity: PublicIdentity::from_bytes(&identity)?,
+            ephemeral,
         };
-        let fingerprint = blake3::hash(&peer.identity_pub).to_hex().to_string();
-        Ok(SessionKeys {
-            tx_key,
-            rx_key,
-            peer_identity: peer.identity_pub,
-            peer_fingerprint: fingerprint,
-            safety_number: crate::safety_number(&identity.verifying_key.to_bytes(), &peer.identity_pub),
+        if peer.identity == self.local.identity || peer.ephemeral == self.local.ephemeral {
+            return Err(CryptoError::Reflection);
+        }
+
+        let signature = self
+            .identity
+            .sign(&signed_transcript(self.role, &self.local, &peer));
+        Ok((
+            AwaitingSignature {
+                role: self.role,
+                secret: self.secret,
+                local: self.local,
+                peer,
+            },
+            signature,
+        ))
+    }
+}
+
+/// A handshake waiting for the peer to prove it owns its identity key.
+pub struct AwaitingSignature {
+    role: Role,
+    secret: StaticSecret,
+    local: Party,
+    peer: Party,
+}
+
+impl AwaitingSignature {
+    /// Verifies the peer's signature and, only then, derives the traffic keys.
+    pub fn finish(self, signature: &[u8; SIGNATURE_LEN]) -> Result<Session, CryptoError> {
+        let signature = ed25519_dalek::Signature::from_bytes(signature);
+        self.peer
+            .identity
+            .verifying_key()
+            .verify_strict(
+                &signed_transcript(self.role.peer(), &self.peer, &self.local),
+                &signature,
+            )
+            .map_err(|_| CryptoError::BadSignature)?;
+
+        let shared = self
+            .secret
+            .diffie_hellman(&PublicKey::from(self.peer.ephemeral));
+        if !shared.was_contributory() {
+            return Err(CryptoError::InvalidPeerKey);
+        }
+
+        let (initiator, responder) = match self.role {
+            Role::Initiator => (&self.local, &self.peer),
+            Role::Responder => (&self.peer, &self.local),
+        };
+        let salt = [
+            SALT_DOMAIN,
+            initiator.identity.as_bytes(),
+            &initiator.ephemeral,
+            responder.identity.as_bytes(),
+            &responder.ephemeral,
+        ]
+        .concat();
+        let hkdf = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+        let mut init_to_resp = Zeroizing::new([0u8; 32]);
+        let mut resp_to_init = Zeroizing::new([0u8; 32]);
+        hkdf.expand(INFO_INIT_TO_RESP, init_to_resp.as_mut())
+            .map_err(|_| CryptoError::Kdf)?;
+        hkdf.expand(INFO_RESP_TO_INIT, resp_to_init.as_mut())
+            .map_err(|_| CryptoError::Kdf)?;
+
+        let (send_key, recv_key) = match self.role {
+            Role::Initiator => (&init_to_resp, &resp_to_init),
+            Role::Responder => (&resp_to_init, &init_to_resp),
+        };
+        Ok(Session {
+            send: SendCipher::new(send_key),
+            recv: RecvCipher::new(recv_key),
+            safety_number: SafetyNumber::compute(&self.local.identity, &self.peer.identity),
+            peer: self.peer.identity,
         })
     }
 }
 
-fn transcript(initiator_eph: &[u8; 32], responder_eph: &[u8; 32]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(DOMAIN.len() + 64);
-    bytes.extend_from_slice(DOMAIN);
-    bytes.extend_from_slice(initiator_eph);
-    bytes.extend_from_slice(responder_eph);
-    bytes
-}
-
-pub fn derive_directional_keys(shared: &[u8; 32]) -> crate::Result<([u8; 32], [u8; 32])> {
-    let hk = Hkdf::<Sha256>::new(None, shared);
-    let mut init_to_resp = [0u8; 32];
-    let mut resp_to_init = [0u8; 32];
-    hk.expand(b"sacx-init-to-resp", &mut init_to_resp)
-        .map_err(|_| crate::Error::KeyDerivation)?;
-    hk.expand(b"sacx-resp-to-init", &mut resp_to_init)
-        .map_err(|_| crate::Error::KeyDerivation)?;
-    Ok((init_to_resp, resp_to_init))
+/// An established session with an authenticated peer.
+pub struct Session {
+    pub send: SendCipher,
+    pub recv: RecvCipher,
+    /// The identity the peer proved it holds. Whether that identity belongs to
+    /// the person you expect is for [`SafetyNumber`] comparison to settle.
+    pub peer: PublicIdentity,
+    pub safety_number: SafetyNumber,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FrameType;
 
-    #[test]
-    fn peers_derive_matching_directional_keys() {
-        let initiator_identity = crate::Identity::generate();
-        let responder_identity = crate::Identity::generate();
-        let initiator = HandshakeState::new(&initiator_identity);
-        let responder = HandshakeState::new(&responder_identity);
-        let initiator_hello = initiator.hello;
-        let responder_hello = responder.hello;
-        let initiator_signature = HandshakeState::sign_transcript(
-            &initiator_identity,
-            &initiator_hello.eph_pub,
-            &responder_hello.eph_pub,
-        );
-        let responder_signature = HandshakeState::sign_transcript(
-            &responder_identity,
-            &initiator_hello.eph_pub,
-            &responder_hello.eph_pub,
-        );
+    struct Exchange {
+        alice: AwaitingSignature,
+        bob: AwaitingSignature,
+        alice_sig: [u8; 64],
+        bob_sig: [u8; 64],
+    }
 
-        let initiator_keys = initiator
-            .finish(
-                &initiator_identity,
-                responder_hello,
-                responder_signature,
-                true,
-            )
-            .expect("initiator keys");
-        let responder_keys = responder
-            .finish(
-                &responder_identity,
-                initiator_hello,
-                initiator_signature,
-                false,
-            )
-            .expect("responder keys");
+    fn exchange(alice: &Identity, bob: &Identity) -> Exchange {
+        let (a, a_hello) = Handshake::start(alice, Role::Initiator).unwrap();
+        let (b, b_hello) = Handshake::start(bob, Role::Responder).unwrap();
+        let (a, alice_sig) = a.receive_hello(&b_hello).unwrap();
+        let (b, bob_sig) = b.receive_hello(&a_hello).unwrap();
+        Exchange {
+            alice: a,
+            bob: b,
+            alice_sig,
+            bob_sig,
+        }
+    }
 
-        assert_eq!(initiator_keys.tx_key, responder_keys.rx_key);
-        assert_eq!(initiator_keys.rx_key, responder_keys.tx_key);
-        assert_eq!(initiator_keys.safety_number, responder_keys.safety_number);
+    fn identities() -> (Identity, Identity) {
+        (Identity::generate().unwrap(), Identity::generate().unwrap())
     }
 
     #[test]
-    fn handshake_rejects_tampered_signature() {
-        let initiator_identity = crate::Identity::generate();
-        let responder_identity = crate::Identity::generate();
-        let initiator = HandshakeState::new(&initiator_identity);
-        let responder = HandshakeState::new(&responder_identity);
-        let initiator_hello = initiator.hello;
-        let responder_hello = responder.hello;
-        let mut signature = HandshakeState::sign_transcript(
-            &responder_identity,
-            &initiator_hello.eph_pub,
-            &responder_hello.eph_pub,
-        );
-        signature[0] ^= 0x80;
+    fn full_handshake_and_directional_encryption() {
+        let (alice, bob) = identities();
+        let ex = exchange(&alice, &bob);
+        let mut a = ex.alice.finish(&ex.bob_sig).unwrap();
+        let mut b = ex.bob.finish(&ex.alice_sig).unwrap();
 
-        assert!(initiator
-            .finish(&initiator_identity, responder_hello, signature, true)
-            .is_err());
+        assert_eq!(a.peer, bob.public());
+        assert_eq!(b.peer, alice.public());
+        assert_eq!(a.safety_number, b.safety_number);
+
+        for i in 0..3 {
+            let to_bob = a.send.seal(FrameType::Chat, &format!("a{i}")).unwrap();
+            assert_eq!(
+                b.recv.open(&to_bob).unwrap().payload.as_str(),
+                format!("a{i}")
+            );
+            let to_alice = b.send.seal(FrameType::Burn, &format!("b{i}")).unwrap();
+            assert_eq!(
+                a.recv.open(&to_alice).unwrap().payload.as_str(),
+                format!("b{i}")
+            );
+        }
+    }
+
+    #[test]
+    fn the_two_directions_use_different_keys() {
+        let (alice, bob) = identities();
+        let ex = exchange(&alice, &bob);
+        let mut a = ex.alice.finish(&ex.bob_sig).unwrap();
+        // Alice's own frame, bounced back to her, must not decrypt.
+        let wire = a.send.seal(FrameType::Chat, "echo").unwrap();
+        assert!(matches!(a.recv.open(&wire), Err(CryptoError::Decrypt)));
+    }
+
+    #[test]
+    fn tampered_signature_is_rejected() {
+        let (alice, bob) = identities();
+        let ex = exchange(&alice, &bob);
+        let mut bad = ex.bob_sig;
+        bad[10] ^= 1;
+        assert!(matches!(
+            ex.alice.finish(&bad),
+            Err(CryptoError::BadSignature)
+        ));
+    }
+
+    #[test]
+    fn swapped_ephemeral_key_is_rejected_by_both_sides() {
+        let (alice, bob) = identities();
+        let mallory = Identity::generate().unwrap();
+        let (a, a_hello) = Handshake::start(&alice, Role::Initiator).unwrap();
+        let (b, b_hello) = Handshake::start(&bob, Role::Responder).unwrap();
+        let (_, m_hello) = Handshake::start(&mallory, Role::Initiator).unwrap();
+
+        // Mallory keeps the real identities but substitutes her ephemeral.
+        let mut a_forged = a_hello;
+        a_forged[32..].copy_from_slice(&m_hello[32..]);
+        let mut b_forged = b_hello;
+        b_forged[32..].copy_from_slice(&m_hello[32..]);
+
+        let (a, a_sig) = a.receive_hello(&b_forged).unwrap();
+        let (b, b_sig) = b.receive_hello(&a_forged).unwrap();
+        assert!(matches!(a.finish(&b_sig), Err(CryptoError::BadSignature)));
+        assert!(matches!(b.finish(&a_sig), Err(CryptoError::BadSignature)));
+    }
+
+    #[test]
+    fn substituted_identity_cannot_hijack_a_peers_ephemeral() {
+        let (alice, bob) = identities();
+        let mallory = Identity::generate().unwrap();
+        let (a, a_hello) = Handshake::start(&alice, Role::Initiator).unwrap();
+        let (b, b_hello) = Handshake::start(&bob, Role::Responder).unwrap();
+
+        // Mallory forwards Alice's ephemeral to Bob under her own identity.
+        let mut relabelled = a_hello;
+        relabelled[..32].copy_from_slice(mallory.public().as_bytes());
+
+        let (a, _) = a.receive_hello(&b_hello).unwrap();
+        let (_, b_sig) = b.receive_hello(&relabelled).unwrap();
+        // Bob signed over Mallory's identity, so Alice refuses the signature.
+        assert!(matches!(a.finish(&b_sig), Err(CryptoError::BadSignature)));
+    }
+
+    #[test]
+    fn man_in_the_middle_with_own_keys_changes_the_safety_number() {
+        let (alice, bob) = identities();
+        let mallory = Identity::generate().unwrap();
+        // Two separate, individually valid handshakes. Only comparing the
+        // safety number out of band can reveal this.
+        let left = exchange(&alice, &mallory);
+        let right = exchange(&mallory, &bob);
+        let alice_view = left.alice.finish(&left.bob_sig).unwrap();
+        let bob_view = right.bob.finish(&right.alice_sig).unwrap();
+        assert_ne!(alice_view.safety_number, bob_view.safety_number);
+    }
+
+    #[test]
+    fn reflected_hello_is_rejected() {
+        let alice = Identity::generate().unwrap();
+        let (a, hello) = Handshake::start(&alice, Role::Initiator).unwrap();
+        assert!(matches!(
+            a.receive_hello(&hello),
+            Err(CryptoError::Reflection)
+        ));
+    }
+
+    #[test]
+    fn signature_is_bound_to_the_signers_role() {
+        let (alice, bob) = identities();
+        // Both claim to be the initiator: the roles do not match up.
+        let (a, a_hello) = Handshake::start(&alice, Role::Initiator).unwrap();
+        let (b, b_hello) = Handshake::start(&bob, Role::Initiator).unwrap();
+        let (a, _) = a.receive_hello(&b_hello).unwrap();
+        let (_, b_sig) = b.receive_hello(&a_hello).unwrap();
+        assert!(matches!(a.finish(&b_sig), Err(CryptoError::BadSignature)));
+    }
+
+    #[test]
+    fn low_order_ephemeral_key_is_rejected() {
+        let (alice, mallory) = identities();
+        let (a, _) = Handshake::start(&alice, Role::Initiator).unwrap();
+
+        let mut hello = [0u8; HELLO_LEN];
+        hello[..32].copy_from_slice(mallory.public().as_bytes());
+        let (a, _) = a.receive_hello(&hello).unwrap();
+
+        // Mallory signs correctly, so only the key check can stop this.
+        let signature = mallory.sign(&signed_transcript(Role::Responder, &a.peer, &a.local));
+        assert!(matches!(
+            a.finish(&signature),
+            Err(CryptoError::InvalidPeerKey)
+        ));
+    }
+
+    #[test]
+    fn sessions_between_the_same_peers_use_fresh_keys() {
+        let (alice, bob) = identities();
+        let first = exchange(&alice, &bob);
+        let second = exchange(&alice, &bob);
+        let mut a1 = first.alice.finish(&first.bob_sig).unwrap();
+        let mut b2 = second.bob.finish(&second.alice_sig).unwrap();
+        let wire = a1.send.seal(FrameType::Chat, "old session").unwrap();
+        assert!(matches!(b2.recv.open(&wire), Err(CryptoError::Decrypt)));
     }
 }
